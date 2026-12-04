@@ -85,7 +85,7 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
-#claude 
+#claude
 claude/
 *.zip
 
@@ -100,3 +100,5 @@ secrets/
 *.artifact
 report.html
 report.json
+###     zip/
+zip/
