@@ -95,3 +95,8 @@ node_modules/
 
 ## secrets
 secrets/
+# Flyway ignores
+*.user.toml
+*.artifact
+report.html
+report.json
