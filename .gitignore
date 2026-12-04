@@ -92,3 +92,6 @@ claude/
 #npm modules
 node_modules/
 
+
+## secrets
+secrets/
