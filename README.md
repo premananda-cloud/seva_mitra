@@ -47,7 +47,7 @@ Whether it's an elderly resident in a rural municipality, a Manipuri-speaking ci
 
 ### 🔒 Secure by Design
 
-- **JWT + bcrypt** authentication (cost factor 12)
+- **JWT (RS256, locally generated key pair) + bcrypt** authentication (cost factor 12)
 - Role-based access control: `super_admin` / `department_admin`
 - Admin endpoints restricted to **localhost only** via middleware
 - **Razorpay** payment gateway — PCI-DSS compliant, per-department keys
@@ -58,7 +58,7 @@ Whether it's an elderly resident in a rural municipality, a Manipuri-speaking ci
 
 - Modular **FastAPI** architecture — 8 domain routers, 40+ endpoints
 - `src/api/` structure with app factory (`main.py`) and shared dependency injection
-- SQLite for development, PostgreSQL / MySQL / MSSQL for production (see Database section)
+- **PostgreSQL** with Flyway-managed schema migrations (see Database section)
 - Docker + docker-compose for reproducible deployments
 
 ---
@@ -86,8 +86,8 @@ Whether it's an elderly resident in a rural municipality, a Manipuri-speaking ci
 **Backend** (`src/`)
 - FastAPI + Uvicorn
 - SQLAlchemy 2.0 ORM
-- SQLite (dev) / PostgreSQL / MySQL / MSSQL (prod)
-- bcrypt + JWT via `python-jose`
+- PostgreSQL + Flyway (versioned SQL migrations)
+- bcrypt + JWT (RS256)
 - Pydantic v2
 - Razorpay SDK (mock payment engine included)
 
@@ -105,7 +105,9 @@ Whether it's an elderly resident in a rural municipality, a Manipuri-speaking ci
 - Node.js 18+
 - Python 3.11+
 - pip + virtualenv
-- PostgreSQL 15+ (production) or SQLite (development — no setup needed)
+- PostgreSQL 15+
+- Flyway CLI (database migrations)
+- OpenSSL (JWT key generation)
 - Docker (optional but recommended)
 
 ### Quick Start with Docker
@@ -113,7 +115,7 @@ Whether it's an elderly resident in a rural municipality, a Manipuri-speaking ci
 ```bash
 git clone https://github.com/premananda-cloud/seva_mitra.git
 cd seva_mitra
-cp src/api/.env.example .env        # fill in your secrets
+cp .env.example .env                # fill in your secrets
 docker-compose up --build
 ```
 
@@ -135,13 +137,19 @@ pip install -r requirements.txt
 pip install 'pydantic[email]'     # required for email validation
 
 # Copy and configure environment
-cp src/api/.env.example .env      # edit as needed
+cp .env.example .env              # edit as needed
+
+# Generate the JWT key pair (does nothing if it already exists)
+./generate_key.sh
+
+# Create the database schema (PostgreSQL must be running — see Database section)
+./migrate.sh migrate
 
 # Start the server
 uvicorn main:app --reload --port 8000
 ```
 
-The database (`koisk.db`) is created automatically on first startup. A default super admin is seeded:
+On first startup a default super admin is seeded:
 
 | Field    | Value        |
 |----------|-------------|
@@ -165,26 +173,37 @@ npm run dev         # starts on http://localhost:5173
 
 ## 🗄️ Database
 
-The database is created automatically when the app starts for the first time (`Base.metadata.create_all` is called inside `init_db()` which fires on FastAPI startup). You do not need to run any migrations manually for a fresh install.
+PostgreSQL is the supported database. The schema is managed with [Flyway](https://flywaydb.org): versioned SQL files in `migrations/` are the source of truth, and the application does not create tables itself.
 
-### Switching Databases
+```bash
+# One-time: create the role and database (Flyway does not create them)
+createuser --pwprompt koisk
+createdb -O koisk koisk_db
 
-Set the `DATABASE_URL` environment variable and install the relevant driver. No other code changes are needed — SQLAlchemy handles the rest.
+# Apply the schema — reads .env, uses flyway.toml
+./migrate.sh migrate
+./migrate.sh info          # show applied / pending migrations
+```
 
-| Database | DATABASE_URL format | Driver |
-|---|---|---|
-| **SQLite** (default/dev) | `sqlite:///./koisk.db` | none |
-| **PostgreSQL** (recommended prod) | `postgresql://user:pass@host:5432/dbname` | `pip install psycopg2-binary` |
-| **MySQL / MariaDB** | `mysql+pymysql://user:pass@host:3306/dbname` | `pip install PyMySQL` |
-| **MS SQL Server** | `mssql+pyodbc://user:pass@host/dbname?driver=ODBC+Driver+17+for+SQL+Server` | `pip install pyodbc` |
+Credentials live only in `.env` (never in a tracked file). Migrations:
 
-> For PostgreSQL/MySQL/MSSQL the database itself must be created first (e.g. `createdb koisk_db`). The app only creates tables, not the database container.
+| File | Contents |
+|---|---|
+| `V1__helpers.sql` | `updated_at` trigger function |
+| `V2__users_and_admins.sql` | `users`, `admins` |
+| `V3__kiosk.sql` | `kiosk_sessions`, `kiosk_config` |
+| `V4__department_consumers.sql` | electricity, water, gas, municipal consumer tables |
+| `V5__payments.sql` | `payment_profiles`, `payments`, `refunds` |
+| `V6__service_requests.sql` | `service_requests` |
+| `V7__seed_kiosk_config.sql` | default `kiosk_config` rows |
+
+> The Python code is being moved over to this schema. Progress is tracked in [docs/STATUS.md](docs/STATUS.md).
 
 ### Optional DB Tuning (env vars)
 
 | Variable | Default | Description |
 |---|---|---|
-| `DB_POOL_SIZE` | `10` | SQLAlchemy connection pool size (ignored for SQLite) |
+| `DB_POOL_SIZE` | `10` | SQLAlchemy connection pool size |
 | `DB_MAX_OVERFLOW` | `20` | Extra connections beyond pool |
 | `SQL_ECHO` | `false` | Set `true` to log all SQL queries |
 
@@ -229,9 +248,9 @@ curl -X POST http://localhost:8000/admin/register \
 ### Viewing Super Admins Directly
 
 ```bash
-# Via sqlite3
-sqlite3 koisk.db \
-  "SELECT id, username, email, is_active FROM admins WHERE role='super_admin';"
+# Via psql
+psql -h localhost -U koisk -d koisk_db \
+  -c "SELECT id, username, email, is_active FROM admins WHERE role='super_admin';"
 
 # Via Python (run from project root with venv active)
 python3 - <<'EOF'
@@ -284,12 +303,15 @@ Current locales: `en`, `hi`, `ta`, `te`, `kn`, `mr`, `od`, `ma` (Meitei-Mayek)
 
 ## ⚙️ Environment Variables
 
-Copy `src/api/.env.example` to `.env` in the project root and fill in your values.
+Copy `.env.example` to `.env` in the project root and fill in your values.
 
 | Variable | Default | Description |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///./koisk.db` | Database connection string |
-| `SECRET_KEY` | `koisk-dev-secret-...` | JWT signing key — **change in production** |
+| `POSTGRES_HOST` / `POSTGRES_PORT` | `localhost` / `5432` | PostgreSQL server (used by the app and by Flyway) |
+| `POSTGRES_DB` / `POSTGRES_USER` | `koisk_db` / `koisk` | Database and role |
+| `POSTGRES_PASSWORD` | — | Role password — set it in `.env` |
+| `DATABASE_URL` | built from the values above | Application connection string |
+| `JWT_PRIVATE_KEY_PATH` / `JWT_PUBLIC_KEY_PATH` | `secrets/jwt/private.pem` / `public.pem` | RS256 key pair, created by `./generate_key.sh` |
 | `ADMIN_DEFAULT_PASSWORD` | `Admin@1234` | Password for the seeded default super admin |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed frontend origins |
 | `MOCK_PAYMENT` | `true` | Use mock payment engine instead of real gateway |
@@ -304,6 +326,12 @@ seva_mitra/
 │
 ├── main.py                          # FastAPI app factory — mounts all routers
 ├── requirements.txt
+├── .env.example                     # copy to .env
+├── flyway.toml                      # Flyway config (credentials come from .env)
+├── migrate.sh                       # loads .env and runs Flyway
+├── generate_key.sh                  # creates the RS256 key pair in secrets/jwt/ (gitignored)
+├── migrations/                      # V1–V7 SQL migrations — schema source of truth
+├── docs/                            # ARCHITECTURE, TECH_STACK, STATUS, devlog/
 │
 ├── src/
 │   ├── api/
@@ -358,8 +386,6 @@ seva_mitra/
 │           ├── localdb/             # IndexedDB v3 wrapper
 │           ├── orchestrator/        # Backend probe + mock fallback
 │           └── payment/             # Gateway adapters, offline queue
-│
-└── koisk.db                         # SQLite database (created on first startup)
 ```
 
 ---
@@ -371,7 +397,8 @@ seva_mitra/
 - All payments processed via Razorpay — card data never touches this server
 - SQL injection prevented via SQLAlchemy ORM parameterisation
 - `/admin/*` routes are blocked for all non-localhost IPs at middleware level
-- For production: use PostgreSQL (not SQLite), set a strong `SECRET_KEY`, and restrict filesystem permissions on the server
+- JWTs are signed with an RS256 private key kept in `secrets/jwt/` (gitignored) — protect it, and never commit `.env`
+- For production: use strong database credentials and restrict filesystem permissions on the server (especially `secrets/`)
 
 ---
 
@@ -384,6 +411,14 @@ SUBMITTED → ACKNOWLEDGED → IN_PROGRESS → DELIVERED
 ```
 
 Citizens can track their request status in real time from any kiosk terminal.
+
+---
+
+## 📚 Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Tech stack](docs/TECH_STACK.md)
+- [Current status](docs/STATUS.md) · [Devlog](docs/devlog/)
 
 ---
 
